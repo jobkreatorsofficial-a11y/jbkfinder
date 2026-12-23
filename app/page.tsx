@@ -135,7 +135,35 @@ interface FormState {
   jdMode: "paste" | "upload";
   pdfName: string;
   pdfBusy: boolean;
+  // Match rules. These drive the eligibility gate and the quality engine in
+  // n8n. Blank means "use the workflow's own default", so leaving the whole
+  // block alone behaves exactly as before.
+  roleFamily: string;
+  roleExclude: string;
+  qualification: string;
+  maxNoticeDays: string;
+  qualityThreshold: string;
+  maxKeywords: string;
+  allowNear: boolean;
 }
+
+// The role subtypes the match engine knows. Picking one is what stops a field
+// sales CV passing an inside sales JD: the engine holds the include and
+// exclude title lists for each, so only the key travels.
+const ROLE_FAMILIES: { key: string; label: string }[] = [
+  { key: "", label: "Let the AI decide from the JD" },
+  { key: "inside_sales", label: "Inside sales / telecalling" },
+  { key: "field_sales", label: "Field sales / feet on street" },
+  { key: "counter_sales", label: "Counter / showroom sales" },
+  { key: "channel_sales", label: "Channel / distributor sales" },
+  { key: "hr_recruiter", label: "Recruitment / talent acquisition" },
+  { key: "hr_generalist", label: "HR generalist / payroll" },
+  { key: "customer_support", label: "Customer support / BPO" },
+  { key: "accounts_finance", label: "Accounts / finance" },
+  { key: "operations", label: "Operations / supply chain" },
+  { key: "marketing", label: "Marketing" },
+  { key: "tech", label: "Technology" },
+];
 
 interface RunState {
   running: boolean;
@@ -180,6 +208,13 @@ function blankForm(platform: Platform): FormState {
     jdMode: "paste",
     pdfName: "",
     pdfBusy: false,
+    roleFamily: "",
+    roleExclude: "",
+    qualification: "",
+    maxNoticeDays: "",
+    qualityThreshold: "",
+    maxKeywords: "",
+    allowNear: true,
   };
 }
 
@@ -235,6 +270,13 @@ const COL = {
   link: ["Profile Link", "Profile URL", "Profile", "Link"],
   sourcedAt: ["Sourced At", "SourcedAt", "Date"],
   candidateId: ["Candidate ID", "CandidateID", "Id"],
+  // The match engine's verdict. "Why" is the one-line reason a candidate is
+  // ranked where they are: the pitch when they cleared the gate, the first
+  // fail reason when they did not. "Evidence" holds the per-dimension quotes
+  // behind the score, shown on hover rather than taking a column.
+  why: ["Why", "Fit Reason", "Reason"],
+  evidence: ["Evidence"],
+  eligibility: ["Eligibility"],
 };
 
 const CLUSTERS: Record<string, string[]> = {
@@ -332,6 +374,9 @@ export default function Page() {
   const [runFilter, setRunFilter] = useState<"all" | PlatformId>("all");
   const [view, setView] = useState<"results" | "runs">("results");
   const [copiedKey, setCopiedKey] = useState("");
+  // Recruiter verdicts, keyed source|candidateId. Held locally so a judged row
+  // shows its verdict straight away; the database is the real record.
+  const [verdicts, setVerdicts] = useState<Record<string, "good" | "bad" | "saving" | "error">>({});
   const [refreshing, setRefreshing] = useState(false);
   const [resultsPage, setResultsPage] = useState(1);
   const [titleSuggests, setTitleSuggests] = useState<RoleSuggestion[]>([]);
@@ -650,6 +695,20 @@ export default function Page() {
     if (p.supports.pagination) {
       payload.page = String(opts.page ?? pageOf(f));
     }
+    // Match rules. Each key is sent only when it has a value, so a blank field
+    // leaves the workflow's own default in place rather than overriding it
+    // with an empty string.
+    if (f.roleFamily.trim()) payload.roleFamily = f.roleFamily.trim();
+    if (f.roleExclude.trim()) payload.roleExclude = f.roleExclude.trim();
+    if (f.qualification.trim()) payload.qualification = f.qualification.trim();
+    if (f.maxNoticeDays.trim() && Number.isFinite(Number(f.maxNoticeDays)))
+      payload.maxNoticeDays = String(Number(f.maxNoticeDays));
+    if (f.qualityThreshold.trim() && Number.isFinite(Number(f.qualityThreshold)))
+      payload.qualityThreshold = String(Number(f.qualityThreshold));
+    if (f.maxKeywords.trim() && Number.isFinite(Number(f.maxKeywords)))
+      payload.maxKeywords = String(Number(f.maxKeywords));
+    // Only worth sending when it differs from the workflow default of true.
+    if (!f.allowNear) payload.allowNear = "false";
     if (p.supports.revealCount) {
       // opts.reveal overrides for the multi-page reveal-all walk; otherwise the
       // form value (blank omits the key so the workflow uses its own default).
@@ -877,6 +936,40 @@ export default function Page() {
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(""), 1400);
     });
+  }
+
+  // Records whether a candidate was worth calling. Without these verdicts the
+  // quality score cannot be checked against reality, so this is the one
+  // control on the row that feeds back into how the system ranks.
+  async function judge(c: Candidate, verdict: "good" | "bad") {
+    const candidateId = pick(c, COL.candidateId);
+    const source = String(c["Source"] ?? c["source"] ?? "").trim();
+    if (!candidateId || !source) return;
+    const key = `${source}|${candidateId}`;
+    setVerdicts((prev) => ({ ...prev, [key]: "saving" }));
+    try {
+      const r = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source,
+          candidateId,
+          verdict,
+          jobTitle: form.jobTitle,
+          clientName: form.clientName,
+        }),
+      });
+      const d = await r.json();
+      setVerdicts((prev) => ({ ...prev, [key]: d.ok ? verdict : "error" }));
+    } catch {
+      setVerdicts((prev) => ({ ...prev, [key]: "error" }));
+    }
+  }
+
+  function verdictOf(c: Candidate) {
+    const candidateId = pick(c, COL.candidateId);
+    const source = String(c["Source"] ?? c["source"] ?? "").trim();
+    return verdicts[`${source}|${candidateId}`];
   }
 
   // The sheet is cumulative and upserts on Candidate ID, so the same profile can
@@ -1320,6 +1413,125 @@ export default function Page() {
           </div>
         )}
 
+        {/* Match rules. These are what decide who is allowed through and who
+            gets a phone number, so they sit together rather than being mixed
+            in with the search filters above. Every field is optional. */}
+        <details className="field">
+          <summary>
+            Match rules <span className="hint">role subtype, quality bar, exclusions</span>
+          </summary>
+
+          <div className="field">
+            <label>
+              Role subtype <span className="hint">the single biggest filter</span>
+            </label>
+            <select
+              value={form.roleFamily}
+              onChange={(e) => patchForm(active, { roleFamily: e.target.value })}
+            >
+              {ROLE_FAMILIES.map((r) => (
+                <option key={r.key || "auto"} value={r.key}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+            <div className="field-note">
+              Set this and a field sales CV can never pass an inside sales JD, however well its
+              keywords match. Leave it on auto and the AI reads the subtype off the JD.
+            </div>
+          </div>
+
+          <div className="field">
+            <label>
+              Also exclude these titles <span className="hint">optional, comma separated</span>
+            </label>
+            <input
+              type="text"
+              value={form.roleExclude}
+              onChange={(e) => patchForm(active, { roleExclude: e.target.value })}
+              placeholder="e.g. collection executive, recovery agent"
+            />
+            <div className="field-note">
+              Near misses this client keeps rejecting. A title hit here fails the candidate
+              outright, ahead of every other check.
+            </div>
+          </div>
+
+          <div className="row2">
+            <div className="field">
+              <label>
+                Quality bar <span className="hint">blank = 80</span>
+              </label>
+              <input
+                type="number"
+                min={0}
+                max={100}
+                value={form.qualityThreshold}
+                onChange={(e) => patchForm(active, { qualityThreshold: e.target.value })}
+                placeholder="80"
+              />
+              <div className="field-note">
+                A phone number is only unlocked above this score. Lower it to see more people,
+                raise it to spend fewer credits.
+              </div>
+            </div>
+            <div className="field">
+              <label>
+                Keyword variants <span className="hint">blank = 3</span>
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={5}
+                value={form.maxKeywords}
+                onChange={(e) => patchForm(active, { maxKeywords: e.target.value })}
+                placeholder="3"
+              />
+              <div className="field-note">
+                How many different search phrases to try per run. More variants means a wider
+                pool and more portal requests.
+              </div>
+            </div>
+          </div>
+
+          <div className="row2">
+            <div className="field">
+              <label>
+                Qualification <span className="hint">optional, any one of</span>
+              </label>
+              <input
+                type="text"
+                value={form.qualification}
+                onChange={(e) => patchForm(active, { qualification: e.target.value })}
+                placeholder="e.g. B.Com, BBA, Graduate"
+              />
+            </div>
+            <div className="field">
+              <label>
+                Max notice period <span className="hint">days, optional</span>
+              </label>
+              <input
+                type="number"
+                min={0}
+                value={form.maxNoticeDays}
+                onChange={(e) => patchForm(active, { maxNoticeDays: e.target.value })}
+                placeholder="e.g. 30"
+              />
+            </div>
+          </div>
+
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={form.allowNear}
+              onChange={(e) => patchForm(active, { allowNear: e.target.checked })}
+            />
+            <span>
+              Include near misses <span className="hint">borderline on one band, flagged to verify on the call</span>
+            </span>
+          </label>
+        </details>
+
         <div className="row2">
           <div className="field">
             <label>Client name</label>
@@ -1539,6 +1751,34 @@ export default function Page() {
               </div>
             ) : (
               <div className="table-wrap">
+                {/* What the gate and the scorer actually did on this run. The
+                    counts ride on the first row, so a run that returned people
+                    but passed none of them says so instead of looking empty for
+                    no stated reason. */}
+                {(() => {
+                  const first = (visible[0] ?? {}) as Candidate;
+                  const counts = first["_counts"] as unknown as Record<string, number> | undefined;
+                  const caveat = String(first["_qualityCaveat"] ?? "");
+                  if (!counts && !caveat) return null;
+                  return (
+                    <div className="run-summary">
+                      {counts && (
+                        <div className="run-counts">
+                          <span>{counts.sourced ?? 0} sourced</span>
+                          <span>{counts.pass ?? 0} passed the gate</span>
+                          <span>{counts.near ?? 0} near</span>
+                          <span>{counts.fail ?? 0} failed</span>
+                          <span>{counts.scored ?? 0} scored</span>
+                          <span>{counts.unlocked ?? 0} unlocked</span>
+                          {typeof counts.dedupedAtGate === "number" && counts.dedupedAtGate > 0 && (
+                            <span>{counts.dedupedAtGate} duplicates merged</span>
+                          )}
+                        </div>
+                      )}
+                      {caveat && <div className="run-caveat">{caveat}</div>}
+                    </div>
+                  );
+                })()}
                 <table className="cand">
                   <thead>
                     <tr>
@@ -1550,9 +1790,11 @@ export default function Page() {
                       <th>Exp (yrs)</th>
                       <th>Salary (LPA)</th>
                       <th>Match %</th>
+                      <th>Why</th>
                       <th>Number</th>
                       <th>Contact?</th>
                       <th>Profile</th>
+                      <th>Worth calling?</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1591,6 +1833,9 @@ export default function Page() {
                               </span>
                             </div>
                           </td>
+                          <td className="cell-soft" title={pick(c, COL.evidence) || undefined}>
+                            {pick(c, COL.why) || <Dash />}
+                          </td>
                           <td>
                             {phone ? (
                               <div className="phone-wrap">
@@ -1618,6 +1863,33 @@ export default function Page() {
                             ) : (
                               <Dash />
                             )}
+                          </td>
+                          <td>
+                            {(() => {
+                              const v = verdictOf(c);
+                              if (v === "saving") return <span className="hint">saving</span>;
+                              if (v === "good") return <span className="contact-pill yes">Good</span>;
+                              if (v === "bad") return <span className="contact-pill no">Not a fit</span>;
+                              return (
+                                <div className="verdict-wrap">
+                                  <button
+                                    className="copy-btn"
+                                    title="Worth calling. Teaches the ranking what a good match looks like for this role."
+                                    onClick={() => judge(c, "good")}
+                                  >
+                                    Good
+                                  </button>
+                                  <button
+                                    className="copy-btn"
+                                    title="Not worth calling. This is what lifts precision on the next run."
+                                    onClick={() => judge(c, "bad")}
+                                  >
+                                    No
+                                  </button>
+                                  {v === "error" && <span className="hint">not saved</span>}
+                                </div>
+                              );
+                            })()}
                           </td>
                         </tr>
                       );

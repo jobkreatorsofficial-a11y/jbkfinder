@@ -11,7 +11,10 @@ import {
 } from "@/lib/supabase";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+// The sourcing chain now fetches several keyword variants, runs the eligibility
+// gate and then makes one model call per candidate it scores, so a run takes
+// well past a minute. 300 is the project's configured function timeout.
+export const maxDuration = 300;
 
 // Runs a sourcing job by fanning out across every active recruiter login of the
 // chosen platform. Each login's session cookie lives in Supabase, so one run

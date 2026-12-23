@@ -930,3 +930,64 @@ table.cand .match-num { min-width: 30px; }
   accent-color: var(--brand);
   cursor: pointer;
 }
+
+/* Match rules block: collapsed by default so the main form stays short. */
+details.field > summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  padding: 4px 0;
+  user-select: none;
+}
+details.field > summary::marker { color: var(--gray-pill); }
+details.field[open] > summary { margin-bottom: 8px; }
+details.field select {
+  width: 100%;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--white);
+  border-radius: var(--r-sm);
+  padding: 10px 12px;
+  font-size: 13px;
+  outline: none;
+}
+
+/* What the gate and the scorer did, shown above the results. */
+.run-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.run-counts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-counts > span {
+  font-size: 12px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--cloud);
+  white-space: nowrap;
+}
+.run-caveat {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border-left: 3px solid var(--amber);
+  background: var(--panel-2);
+  color: var(--cloud);
+}
+
+/* Worth calling? controls on each row. */
+.verdict-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
