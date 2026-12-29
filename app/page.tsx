@@ -144,6 +144,9 @@ interface FormState {
   maxNoticeDays: string;
   qualityThreshold: string;
   maxKeywords: string;
+  searchScope: string;
+  resultsPerPage: string;
+  scoreCap: string;
   allowNear: boolean;
 }
 
@@ -214,6 +217,12 @@ function blankForm(platform: Platform): FormState {
     maxNoticeDays: "",
     qualityThreshold: "",
     maxKeywords: "",
+    // Profile Title by default. Full Profile matches the words anywhere in a
+    // CV, which is how a recruiter who has HIRED counsellors comes back on a
+    // search for counsellors.
+    searchScope: "4",
+    resultsPerPage: "160",
+    scoreCap: "",
     allowNear: true,
   };
 }
@@ -707,6 +716,14 @@ export default function Page() {
       payload.qualityThreshold = String(Number(f.qualityThreshold));
     if (f.maxKeywords.trim() && Number.isFinite(Number(f.maxKeywords)))
       payload.maxKeywords = String(Number(f.maxKeywords));
+    // Shine reads these three. They existed in the workflow all along and were
+    // simply unreachable from this form, which capped every dashboard run at
+    // 40 rows a page and 20 scored candidates.
+    if (f.searchScope.trim()) payload.searchin = f.searchScope.trim();
+    if (f.resultsPerPage.trim() && Number.isFinite(Number(f.resultsPerPage)))
+      payload.search_pages = String(Number(f.resultsPerPage));
+    if (f.scoreCap.trim() && Number.isFinite(Number(f.scoreCap)))
+      payload.topN = String(Number(f.scoreCap));
     // Only worth sending when it differs from the workflow default of true.
     if (!f.allowNear) payload.allowNear = "false";
     if (p.supports.revealCount) {
@@ -847,7 +864,17 @@ export default function Page() {
         loadingResults: false,
         timedOut: false,
       });
-      if (!merged.length) {
+      // The workflow sends back a precise diagnosis in _message: an expired
+      // cookie, a missing CSRF token, a page layout that has moved. The console
+      // used to drop it on the floor and show "No candidates returned", so at
+      // the exact moment the answer was already in hand, everyone was left
+      // guessing. Surface it verbatim.
+      const note = merged
+        .map((c) => String((c as Record<string, unknown>)._message ?? ""))
+        .find((m) => m.trim());
+      if (note) {
+        patchRun(id, { formErr: note });
+      } else if (!merged.length) {
         patchRun(id, { formErr: "No candidates — try a fresh cookie or a broader keyword." });
       }
 
@@ -872,8 +899,8 @@ export default function Page() {
         topCandidate: topC ? String(topC.Name || "") : "",
         topScore: topC ? Number(topC["Match %"] ?? topC["Match"] ?? 0) : 0,
         page: startPage,
-        status: "ok",
-        note: "",
+        status: note ? "warning" : "ok",
+        note: note || "",
       };
       setRuns((prev) => [optimistic, ...prev].slice(0, 100));
       await fetch("/api/runs", {
@@ -993,15 +1020,32 @@ export default function Page() {
       const fresh = list.filter((c) => tsOf(c) >= cutoff);
       if (fresh.length) list = fresh;
     }
-    const hasNum = (c: Candidate) => (/^\+/.test(String(pick(c, COL.number) || "")) ? 1 : 0);
+    // This tested for a leading "+", but Shine and the import path both store
+    // bare ten digit numbers, so it never once matched and the tier did nothing.
+    const hasNum = (c: Candidate) =>
+      String(pick(c, COL.number) || "").replace(/\D+/g, "").length >= 10 ? 1 : 0;
+
+    // The gate's verdict outranks everything else. Sorting on keyword match
+    // alone put a Logistics Coordinator the gate had REJECTED above an Academic
+    // Counsellor at Unacademy, because keyword overlap measures word overlap,
+    // not whether someone can do the job. A rejected candidate must never sit
+    // above one who cleared the gate.
+    const ELIG_RANK: Record<string, number> = { pass: 0, near: 1, unknown: 2, fail: 3 };
+    const eligOf = (c: Candidate) => {
+      const v = pick(c, COL.eligibility).toLowerCase();
+      return v in ELIG_RANK ? ELIG_RANK[v] : 2;
+    };
+
     return list.sort((a, b) => {
-      // Profiles whose number is actually revealed float to the top, so the
-      // fetched-with-contact candidates are what you see first (not masked noise).
+      const e = eligOf(a) - eligOf(b);
+      if (e !== 0) return e;
       const nd = hasNum(b) - hasNum(a);
       if (nd !== 0) return nd;
-      const d = tsOf(b) - tsOf(a);
-      if (d !== 0) return d;
-      return Number(pick(b, COL.match) || 0) - Number(pick(a, COL.match) || 0);
+      const m = Number(pick(b, COL.match) || 0) - Number(pick(a, COL.match) || 0);
+      if (m !== 0) return m;
+      // Recency last: within one band you want the best match first, not the
+      // most recently fetched.
+      return tsOf(b) - tsOf(a);
     });
   })();
 
@@ -1492,6 +1536,67 @@ export default function Page() {
                 pool and more portal requests.
               </div>
             </div>
+          </div>
+
+          <div className="row2">
+            <div className="field">
+              <label>
+                Search scope <span className="hint">where the keyword must appear</span>
+              </label>
+              <select
+                value={form.searchScope}
+                onChange={(e) => patchForm(active, { searchScope: e.target.value })}
+              >
+                <option value="4">Profile title only</option>
+                <option value="2">Title or key skills</option>
+                <option value="3">Key skills only</option>
+                <option value="1">Anywhere in the profile</option>
+              </select>
+              <div className="field-note">
+                Title only returns people who hold the job. Anywhere in the profile also
+                returns people who merely mention it, including recruiters who have hired
+                for it.
+              </div>
+            </div>
+            <div className="field">
+              <label>
+                Rows per page <span className="hint">blank = 40</span>
+              </label>
+              <select
+                value={form.resultsPerPage}
+                onChange={(e) => patchForm(active, { resultsPerPage: e.target.value })}
+              >
+                <option value="40">40</option>
+                <option value="80">80</option>
+                <option value="160">160</option>
+              </select>
+              <div className="field-note">
+                How many profiles each portal request returns. 160 fetches the same pool in a
+                quarter of the requests.
+              </div>
+            </div>
+          </div>
+
+          <div className="row2">
+            <div className="field">
+              <label>
+                AI scoring cap <span className="hint">blank = 20</span>
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                value={form.scoreCap}
+                onChange={(e) => patchForm(active, { scoreCap: e.target.value })}
+                placeholder="20"
+              />
+              <div className="field-note">
+                How many candidates get a real quality score with cited evidence. Anyone past
+                this cap comes back ranked but unscored. Set it to your candidate count to
+                score the whole list.
+              </div>
+            </div>
+            <div className="field" />
           </div>
 
           <div className="row2">
