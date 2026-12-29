@@ -336,6 +336,10 @@ const COL = {
   why: ["Why", "Fit Reason", "Reason"],
   evidence: ["Evidence"],
   eligibility: ["Eligibility"],
+  // The engine's own 0-100 read on the candidate, with cited evidence behind
+  // it. Far better at separating a real counsellor from a generic inside sales
+  // CV than keyword match, which only knows whether words appeared.
+  quality: ["Quality", "Quality Score"],
 };
 
 const CLUSTERS: Record<string, string[]> = {
@@ -1138,9 +1142,16 @@ export default function Page() {
       return v in ELIG_RANK ? ELIG_RANK[v] : 2;
     };
 
+    const qualOf = (c: Candidate) => Number(pick(c, COL.quality) || 0);
+
     return list.sort((a, b) => {
       const e = eligOf(a) - eligOf(b);
       if (e !== 0) return e;
+      // Quality before keyword match. Inside the same band a scored Academic
+      // Counsellor at College Dekho was landing below an inside sales CV from a
+      // water purifier company, because both say "sales" and only one was read.
+      const q = qualOf(b) - qualOf(a);
+      if (q !== 0) return q;
       const nd = hasNum(b) - hasNum(a);
       if (nd !== 0) return nd;
       const m = Number(pick(b, COL.match) || 0) - Number(pick(a, COL.match) || 0);
