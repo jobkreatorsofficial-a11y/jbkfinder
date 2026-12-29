@@ -512,12 +512,15 @@ export default function Page() {
     []
   );
 
-  const loadResults = useCallback(async (id: PlatformId, url: string): Promise<Candidate[]> => {
+  const loadResults = useCallback(
+    async (id: PlatformId, url: string, client?: string): Promise<Candidate[]> => {
     try {
       const r = await fetch(`/api/results?platform=${encodeURIComponent(id)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sheetUrl: url, platform: id }),
+        // Scoping to the client is what keeps five months of other people's
+        // candidates out of this JD's results.
+        body: JSON.stringify({ sheetUrl: url, platform: id, client: client || "" }),
       });
       const d = await r.json();
       if (d.ok) {
@@ -532,7 +535,9 @@ export default function Page() {
       // A failed poll tick is not fatal; the next tick tries again.
     }
     return [];
-  }, [rememberIds]);
+  },
+  [rememberIds]
+);
 
   // Run history is shared across recruiters via Supabase now, not localStorage.
   const loadRuns = useCallback(async () => {
@@ -627,28 +632,29 @@ export default function Page() {
   }, [loadRuns]);
 
   const activeSheetUrl = form.sheetUrl;
+  const activeClient = form.clientName;
   useEffect(() => {
-    loadResults(active, activeSheetUrl);
+    loadResults(active, activeSheetUrl, activeClient);
     fetchAccounts(active);
-  }, [active, activeSheetUrl, loadResults, fetchAccounts]);
+  }, [active, activeSheetUrl, activeClient, loadResults, fetchAccounts]);
 
   // Manual refresh: pull the latest stored candidates + run history, with a
   // brief spinner and card flash for feedback.
   const doRefresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([loadResults(active, activeSheetUrl), loadRuns()]);
+      await Promise.all([loadResults(active, activeSheetUrl, activeClient), loadRuns()]);
     } finally {
       window.setTimeout(() => setRefreshing(false), 550);
     }
-  }, [active, activeSheetUrl, loadResults, loadRuns]);
+  }, [active, activeSheetUrl, activeClient, loadResults, loadRuns]);
 
   // Real-time feel: silently refresh on a timer and whenever the tab regains
   // focus/visibility, so the numbers update every time a page is opened.
   useEffect(() => {
     const tick = () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      loadResults(active, activeSheetUrl);
+      loadResults(active, activeSheetUrl, activeClient);
       if (view === "runs") loadRuns();
     };
     const iv = window.setInterval(tick, REFRESH_MS);
@@ -659,7 +665,7 @@ export default function Page() {
       window.removeEventListener("focus", tick);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [active, activeSheetUrl, view, loadResults, loadRuns]);
+  }, [active, activeSheetUrl, activeClient, view, loadResults, loadRuns]);
 
   useEffect(() => {
     const timers = pollTimers.current;
@@ -704,7 +710,7 @@ export default function Page() {
       const timer = setInterval(async () => {
         ticks++;
         patchRun(id, { pollLeft: Math.max(0, MAX_TICKS - ticks) });
-        const rows = await loadResults(id, url);
+        const rows = await loadResults(id, url, meta.form.clientName);
         const freshRows = rows.filter((c) => tsOf(c) >= cutoff);
         const fresh = freshRows.length > 0;
         if (fresh || ticks >= MAX_TICKS) {
@@ -852,6 +858,7 @@ export default function Page() {
       const accountsUsed = new Set<string>();
       let anyOk = false;
       let lastErr = "";
+      let serverNote = "";
       // Foundit/Apna cap a search at ~42 rows, so a 150-count run walks several
       // pages and merges them. Each page reveals its own numbers (reveal-all),
       // and the whole run is recorded once at the end.
@@ -870,12 +877,38 @@ export default function Page() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload),
         });
-        const d = await r.json();
+        // A failing run does not always answer in JSON. A gateway timeout or an
+        // unhandled error in the route comes back as an HTML page, and parsing
+        // that throws, which used to land in the catch below and report "Could
+        // not reach the sourcing service" — the one explanation that was not
+        // true, since the service had answered. Keep the status and a slice of
+        // the body instead, so the next person sees what actually came back.
+        let d: {
+          ok?: boolean;
+          error?: string;
+          accounts?: unknown;
+          candidates?: unknown;
+          message?: string;
+        };
+        const bodyText = await r.text();
+        try {
+          d = JSON.parse(bodyText);
+        } catch {
+          lastErr = `Sourcing service answered ${r.status} with a non-JSON body: ${bodyText
+            .replace(/<[^>]*>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 160)}`;
+          continue;
+        }
         if (!d.ok) {
-          lastErr = d.error || "Could not start sourcing.";
+          lastErr = d.error || `Could not start sourcing (HTTP ${r.status}).`;
           continue;
         }
         anyOk = true;
+        // The placeholder row that used to carry this is no longer counted as a
+        // candidate, so the reason now travels beside the list.
+        if (typeof d.message === "string" && d.message.trim()) serverNote = d.message.trim();
         for (const a of Array.isArray(d.accounts) ? d.accounts : []) {
           if (a && a.ok) accountsUsed.add(String(a.label));
         }
@@ -935,9 +968,9 @@ export default function Page() {
       // used to drop it on the floor and show "No candidates returned", so at
       // the exact moment the answer was already in hand, everyone was left
       // guessing. Surface it verbatim.
-      const note = merged
-        .map((c) => String((c as Record<string, unknown>)._message ?? ""))
-        .find((m) => m.trim());
+      const note =
+        serverNote ||
+        merged.map((c) => String((c as Record<string, unknown>)._message ?? "")).find((m) => m.trim());
       if (note) {
         patchRun(id, { formErr: note });
       } else if (!merged.length) {
@@ -983,9 +1016,12 @@ export default function Page() {
         }),
       });
       loadRuns();
-    } catch {
+    } catch (e: unknown) {
+      // Say which failure this was. "Could not reach" on its own sent people
+      // hunting for a network fault when the real cause was in the response.
+      const detail = e instanceof Error && e.message ? ` (${e.message})` : "";
       patchRun(id, {
-        formErr: "Could not reach the sourcing service.",
+        formErr: `Could not reach the sourcing service${detail}.`,
         running: false,
         submitting: false,
       });

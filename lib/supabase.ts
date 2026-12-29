@@ -281,13 +281,135 @@ interface CandidateReadRow {
   source_account: string | null;
 }
 
+// ── the workflow's own store ─────────────────────────────────────────────────
+//
+// Two stores ended up holding the same work. The console writes `candidates`
+// and `runs` from the API route, after the sourcing request returns. The n8n
+// workflows write `jbk_candidates` and `jbk_runs` themselves, as the last step
+// of the run. Only the first was ever read here, and it is the fragile one: it
+// is written after the HTTP round trip, so it only survives if the request does.
+//
+// On 29 Dec a Shine run found 149 candidates in 297 seconds against a 300
+// second maxDuration. The function was killed before it could store any of
+// them. The workflow had already saved all 149 to its own tables, with richer
+// data than the console keeps — eligibility, quality score, and the per
+// candidate "confirm on the call" notes — and the console showed nothing, with
+// a run history whose newest entry was two hours stale.
+//
+// So read both and merge. The workflow's copy is the durable one: it is written
+// by the process that did the work, before anything has to travel anywhere.
+
+interface WorkflowCandidateRow {
+  candidate_id: string | null;
+  name: string | null;
+  title: string | null;
+  company: string | null;
+  location: string | null;
+  experience_years: number | null;
+  current_salary_lpa: number | null;
+  match_percent: number | null;
+  mobile: string | null;
+  contact_status: string | null;
+  profile_link: string | null;
+  eligibility: string | null;
+  fit_reason: string | null;
+  pitch: string | null;
+  fail_reasons: string | null;
+  verify_on_call: string | null;
+  quality_score: number | null;
+  updated_at: string | null;
+  client_name: string | null;
+}
+
+function workflowRowToCandidate(r: WorkflowCandidateRow): CandidateRow {
+  const num = (v: number | null) => (v === null || v === undefined ? "" : String(v));
+  // "Why" is one line: the pitch when the candidate cleared the gate, the first
+  // fail reason when they did not. Fall back to the stored fit reason.
+  const why =
+    (r.pitch && r.pitch.trim()) ||
+    (r.fail_reasons && r.fail_reasons.split("|")[0].trim()) ||
+    (r.fit_reason && r.fit_reason.trim()) ||
+    "";
+  return {
+    _account: "",
+    "Candidate ID": String(r.candidate_id ?? ""),
+    Name: String(r.name ?? ""),
+    Title: String(r.title ?? ""),
+    Company: String(r.company ?? ""),
+    Location: String(r.location ?? ""),
+    "Experience (yrs)": num(r.experience_years),
+    "Current Salary (LPA)": num(r.current_salary_lpa),
+    "Match %": num(r.match_percent),
+    Number: String(r.mobile ?? ""),
+    "Contact Status": String(r.contact_status ?? ""),
+    "Profile Link": String(r.profile_link ?? ""),
+    Eligibility: String(r.eligibility ?? ""),
+    Why: why,
+    // The gate's own words on what a portal profile could not confirm. These
+    // are the questions to ask on the call, so they belong on the row.
+    Evidence: String(r.verify_on_call ?? ""),
+    Quality: num(r.quality_score),
+    "Sourced At": String(r.updated_at ?? ""),
+    // Carried so the client scoping below can see it.
+    Client: String(r.client_name ?? ""),
+  };
+}
+
+export async function getWorkflowCandidates(
+  platform: string,
+  sinceIso?: string,
+  client?: string
+): Promise<CandidateRow[]> {
+  // jbk_candidates stores the portal's display name ("Shine"), the console uses
+  // the lowercase id. Match case-insensitively rather than assuming either.
+  const q = new URLSearchParams({
+    select:
+      "candidate_id,name,title,company,location,experience_years,current_salary_lpa,match_percent,mobile,contact_status,profile_link,eligibility,fit_reason,pitch,fail_reasons,verify_on_call,quality_score,updated_at,client_name",
+    source: `ilike.${platform}`,
+    order: "updated_at.desc",
+    // PostgREST caps a response at 1000 rows. Newest first, so if this table
+    // ever outgrows the cap the rows lost are the oldest, not a random slice.
+    limit: "1000",
+  });
+  if (sinceIso) q.set("updated_at", `gte.${sinceIso}`);
+  try {
+    const rows = (await req(`jbk_candidates?${q}`, {
+      method: "GET",
+      headers: headers(),
+    })) as WorkflowCandidateRow[];
+    return (rows || []).map(workflowRowToCandidate);
+  } catch {
+    // The console still works off its own store if this table is absent.
+    return [];
+  }
+}
+
 // Read candidates back for the dashboard. Returns the stored `data` blob merged
 // with the source account, so the dashboard's column logic works unchanged.
 // PostgREST caps a single response at 1000 rows, so this pages through with the
 // Range header until every stored candidate is pulled (Foundit alone exceeds 1k).
+// Candidate rows carry the client they were sourced for, but the spelling
+// drifts across five months of runs: "UNIVO Education", "Univo Education",
+// "Unext ", "Unext". Compare on a squashed form so those all meet.
+function clientKey(v: unknown): string {
+  return String(v ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function matchesClient(row: CandidateRow, want: string): boolean {
+  const have = clientKey(row["Client"] ?? row["Client Name"] ?? row["Role"] ?? "");
+  if (!have) return false;
+  // "Univo" should find "Univo Education", and the reverse, without "Unext"
+  // ever matching "Unext Learning"'s neighbours by accident.
+  return have === want || have.startsWith(`${want} `) || want.startsWith(`${have} `);
+}
+
 export async function getCandidates(
   platform: string,
-  sinceIso?: string
+  sinceIso?: string,
+  client?: string
 ): Promise<CandidateRow[]> {
   const q = new URLSearchParams({
     select: "data,source_account,sourced_at",
@@ -328,6 +450,35 @@ export async function getCandidates(
     }
     if (rows.length < PAGE) break;
   }
+
+  // Merge in whatever the workflow stored itself. Anything the console already
+  // holds wins on identity, so a candidate seen twice is shown once; the rest
+  // are runs the console never managed to record.
+  const fromWorkflow = await getWorkflowCandidates(platform, sinceIso, client);
+  if (fromWorkflow.length) {
+    const seen = new Set(
+      out
+        .map((c) => String(c["Candidate ID"] ?? c["CandidateID"] ?? c["Id"] ?? "").trim())
+        .filter(Boolean)
+    );
+    for (const c of fromWorkflow) {
+      const id = String(c["Candidate ID"] ?? "").trim();
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      out.push(c);
+    }
+  }
+
+  // Scope to one client when asked. Without this the console filters by
+  // platform alone, so every candidate ever pulled on this portal shows against
+  // every JD forever: on 29 Dec the Shine view held 798 rows across 13 different
+  // jobs going back to 1 August, including a run called PAGE TEST, and a
+  // counsellor search came back showing Power Apps developers and accounts
+  // assistants left over from other clients.
+  if (client && clientKey(client)) {
+    const want = clientKey(client);
+    return out.filter((c) => matchesClient(c, want));
+  }
   return out;
 }
 
@@ -350,8 +501,75 @@ export async function listRuns(platform?: string): Promise<Record<string, unknow
     limit: "100",
   });
   if (platform) q.set("platform", `eq.${platform}`);
-  const rows = await req(`runs?${q}`, { method: "GET", headers: headers() });
-  return (rows as Record<string, unknown>[]) || [];
+  const rows = ((await req(`runs?${q}`, { method: "GET", headers: headers() })) ||
+    []) as Record<string, unknown>[];
+
+  // Same story as the candidates: the console's own log only records a run if
+  // the request survived, so the longest runs — the ones that found the most —
+  // are exactly the ones missing from it. Merge the workflow's log, which is
+  // written by the run itself.
+  const wq = new URLSearchParams({
+    select:
+      "id,source,job_title,client_name,location,candidates_found,with_numbers,revealed,status,message,ran_at,pages_fetched,eligible_count,scored_count",
+    order: "ran_at.desc",
+    limit: "100",
+  });
+  if (platform) wq.set("source", `ilike.${platform}`);
+  let wrows: Record<string, unknown>[] = [];
+  try {
+    wrows = ((await req(`jbk_runs?${wq}`, { method: "GET", headers: headers() })) ||
+      []) as Record<string, unknown>[];
+  } catch {
+    wrows = [];
+  }
+
+  const n = (v: unknown) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+  const mapped = wrows.map((r) => {
+    const found = n(r.candidates_found);
+    const eligible = n(r.eligible_count);
+    const scored = n(r.scored_count);
+    // The console shows one line of context per run. Say what the run actually
+    // produced rather than naming a "top candidate" this table does not store.
+    const summary = found
+      ? `${eligible} eligible, ${scored} scored, ${n(r.with_numbers)} with numbers`
+      : String(r.message ?? "").slice(0, 200) || "nothing returned";
+    return {
+      id: `wf-${String(r.id)}`,
+      platform: String(r.source ?? "").toLowerCase(),
+      job_title: String(r.job_title ?? ""),
+      client_name: String(r.client_name ?? ""),
+      location: String(r.location ?? ""),
+      candidate_count: found,
+      revealed_count: n(r.revealed),
+      top_candidate: summary,
+      top_score: 0,
+      page: n(r.pages_fetched) || 1,
+      accounts_used: [],
+      created_at: String(r.ran_at ?? ""),
+      status: String(r.status ?? "") === "ok" ? "ok" : "failed",
+      note: String(r.message ?? "").slice(0, 300),
+      // No stored snapshot, so the drill-down falls back to candidates sourced
+      // around the same time, the same way pre-snapshot console runs do.
+      _fromWorkflow: true,
+    } as Record<string, unknown>;
+  });
+
+  // A run recorded in both logs appears once. Match on platform plus a one
+  // minute window, since the two are written seconds apart by different steps,
+  // and keep the workflow's numbers: it counted before anything was dropped.
+  const consoleKept = rows.filter((c) => {
+    const ct = Date.parse(String(c.created_at ?? ""));
+    if (!Number.isFinite(ct)) return true;
+    return !mapped.some((w) => {
+      if (String(w.platform) !== String(c.platform ?? "").toLowerCase()) return false;
+      const wt = Date.parse(String(w.created_at ?? ""));
+      return Number.isFinite(wt) && Math.abs(wt - ct) < 60_000;
+    });
+  });
+
+  return [...mapped, ...consoleKept]
+    .sort((a, b) => Date.parse(String(b.created_at ?? "")) - Date.parse(String(a.created_at ?? "")))
+    .slice(0, 100);
 }
 
 interface RunSnapshotRow {

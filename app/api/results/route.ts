@@ -19,9 +19,12 @@ export async function POST(req: NextRequest) {
 
   const platform = getPlatform(req.nextUrl.searchParams.get("platform") ?? body?.platform);
   const since = typeof body?.since === "string" ? body.since : undefined;
+  // Scope to the client being sourced for. Absent, the view is every candidate
+  // ever pulled on this portal, for every job, going back months.
+  const client = typeof body?.client === "string" ? body.client : undefined;
 
   try {
-    const candidates = await getCandidates(platform.id, since);
+    const candidates = await getCandidates(platform.id, since, client);
     return NextResponse.json({
       ok: true,
       platform: platform.id,

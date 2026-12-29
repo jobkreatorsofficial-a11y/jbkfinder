@@ -190,12 +190,31 @@ export async function POST(req: NextRequest) {
   );
 
   const all: CandidateRow[] = [];
+  // Reasons carried by placeholder rows that were dropped above, kept so the
+  // console can still say why a run came back empty.
+  const diagnostics: string[] = [];
   const perAccount: AccountResult[] = [];
   await Promise.all(
     settled.map(async (outcome, i) => {
       const s = sessions[i];
       if (outcome.status === "fulfilled") {
-        const rows = outcome.value;
+        // When a search comes back empty the workflows emit one placeholder row
+        // so the reason — an expired cookie, a missing CSRF token — has
+        // somewhere to travel. It is not a person. It was being counted and
+        // stored like one, which is why a Foundit run that found nobody wrote a
+        // candidate row, and why the history read "1 found · top: No candidates
+        // returned (0%)" on runs that found nothing at all. Carry the message,
+        // drop the row.
+        const rows = outcome.value.filter((c) => {
+          const id = String(c["Candidate ID"] ?? c["CandidateID"] ?? c["Id"] ?? "").trim();
+          const number = String(c["Number"] ?? c["Phone"] ?? c["Mobile"] ?? "").trim();
+          if (id || number) return true;
+          const why = String(
+            (c as Record<string, unknown>)._message ?? c["Why"] ?? ""
+          ).trim();
+          if (why) diagnostics.push(`${s.label}: ${why}`);
+          return false;
+        });
         all.push(...rows);
         perAccount.push({ label: s.label, ok: true, count: rows.length });
         if (isSupabaseConfigured()) {
@@ -272,5 +291,8 @@ export async function POST(req: NextRequest) {
     platform: platform.id,
     accounts: perAccount,
     candidates: all,
+    // Empty is not the same as broken. When a run returns nobody, this says
+    // which it was, in the workflow's own words.
+    message: diagnostics.join(" | ").slice(0, 400),
   });
 }
