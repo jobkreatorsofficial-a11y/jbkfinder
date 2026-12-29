@@ -153,9 +153,59 @@ interface FormState {
 // The role subtypes the match engine knows. Picking one is what stops a field
 // sales CV passing an inside sales JD: the engine holds the include and
 // exclude title lists for each, so only the key travels.
+// Vocabulary presets sent with the request as roleInclude / roleExclude.
+//
+// The shared match engine knows inside sales, field sales, support and so on,
+// but has no counsellor vocabulary at all. On a live Univo Education run on
+// 29 Dec 2026 that meant an Academic Counsellor at Unacademy could never reach
+// a pass verdict: the title matched nothing, the gate returned "near", and the
+// whole shortlist rested on "Include near misses" being left switched on.
+//
+// The engine already prefers a per-request include/exclude list over its own
+// family defaults, so shipping the vocabulary from here fixes Shine, Apna and
+// Foundit at once without touching the engine.
+//
+// Note the family sent for counselling is deliberately inside_sales, not a new
+// key. The engine downgrades a title to "near" only when the title's family
+// matches the requested one; an unknown key makes every plain Inside Sales
+// Executive fail outright, and those people are worth reading. Counselling is
+// inside sales by mode, so inside_sales is the honest parent here.
+const ROLE_PRESETS: Record<string, { family: string; include: string[]; exclude: string[] }> = {
+  edtech_counsellor: {
+    family: "inside_sales",
+    include: [
+      "admission counsellor", "admission counselor", "admissions counsellor",
+      "academic counsellor", "academic counselor", "education counsellor",
+      "education counselor", "educational counsellor", "career counsellor",
+      "career counselor", "enrollment counsellor", "enrolment counsellor",
+      "admission advisor", "admission adviser", "academic advisor", "education advisor",
+      "learning consultant", "program advisor", "programme advisor", "course advisor",
+      "admission executive", "admission officer", "admission associate",
+      "student counsellor", "student counselor", "counsellor", "counselor",
+      "edtech sales", "education sales", "academic consultant", "admission consultant",
+      "business development associate", "bda",
+    ],
+    exclude: [
+      // In India "counsellor" means a school or clinical psychologist far more
+      // often than an admissions salesperson. Without these, an unfiltered
+      // search returns School Counselor PGT Psychology and Counselor cum Warden.
+      "school counsellor", "school counselor", "clinical", "clinical psychologist",
+      "psychologist", "psychology", "psychotherapist", "therapist", "mental health",
+      "guidance counsellor", "guidance counselor", "wellness", "rehabilitation",
+      "special educator", "child counsellor", "marriage counsellor",
+      // Teaching is not selling.
+      "faculty", "teacher", "lecturer", "professor", "tutor", "trainer", "instructor",
+      "warden", "pgt", "tgt", "prt", "principal",
+      // Not desk based.
+      "field sales", "feet on street", "counter sales", "channel sales", "territory sales",
+    ],
+  },
+};
+
 const ROLE_FAMILIES: { key: string; label: string }[] = [
   { key: "", label: "Let the AI decide from the JD" },
   { key: "inside_sales", label: "Inside sales / telecalling" },
+  { key: "edtech_counsellor", label: "Admission / academic counselling (edtech)" },
   { key: "field_sales", label: "Field sales / feet on street" },
   { key: "counter_sales", label: "Counter / showroom sales" },
   { key: "channel_sales", label: "Channel / distributor sales" },
@@ -707,8 +757,24 @@ export default function Page() {
     // Match rules. Each key is sent only when it has a value, so a blank field
     // leaves the workflow's own default in place rather than overriding it
     // with an empty string.
-    if (f.roleFamily.trim()) payload.roleFamily = f.roleFamily.trim();
-    if (f.roleExclude.trim()) payload.roleExclude = f.roleExclude.trim();
+    // A family with a preset ships its own vocabulary, because the shared match
+    // engine has no words for it. Anything the recruiter typed into Role
+    // exclude is added to the preset rather than replacing it, so a hand
+    // written exclusion can only ever tighten the search, never silently
+    // discard the psychology and teaching filters that make it usable.
+    const preset = ROLE_PRESETS[f.roleFamily.trim()];
+    if (preset) {
+      payload.roleFamily = preset.family;
+      payload.roleInclude = preset.include.join(", ");
+      const typed = f.roleExclude
+        .split(",")
+        .map((x) => x.trim())
+        .filter(Boolean);
+      payload.roleExclude = Array.from(new Set([...preset.exclude, ...typed])).join(", ");
+    } else {
+      if (f.roleFamily.trim()) payload.roleFamily = f.roleFamily.trim();
+      if (f.roleExclude.trim()) payload.roleExclude = f.roleExclude.trim();
+    }
     if (f.qualification.trim()) payload.qualification = f.qualification.trim();
     if (f.maxNoticeDays.trim() && Number.isFinite(Number(f.maxNoticeDays)))
       payload.maxNoticeDays = String(Number(f.maxNoticeDays));
