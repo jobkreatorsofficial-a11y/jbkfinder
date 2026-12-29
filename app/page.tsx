@@ -637,6 +637,18 @@ export default function Page() {
 
   const activeSheetUrl = form.sheetUrl;
   const activeClient = form.clientName;
+
+  // Results are scoped to the Client name field, and the form starts blank on
+  // every fresh load. Left alone that meant the first thing anyone saw was the
+  // unscoped pile: every candidate ever pulled on this portal, for every job.
+  // Seed the field from the most recent run on this platform so the console
+  // opens on the work in hand. It is a prefill, not a lock: clearing the field
+  // still shows everything.
+  useEffect(() => {
+    if (form.clientName.trim()) return;
+    const last = runs.find((r) => r.platform === active && r.clientName.trim());
+    if (last) patchForm(active, { clientName: last.clientName.trim() });
+  }, [runs, active, form.clientName, patchForm]);
   useEffect(() => {
     loadResults(active, activeSheetUrl, activeClient);
     fetchAccounts(active);
